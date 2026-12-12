@@ -1,0 +1,40 @@
+{
+  "left": {
+    "left": 11,
+    "top": 301,
+    "width": 1263,
+    "height": 946
+  },
+  "right": {
+    "left": 1286,
+    "top": 301,
+    "width": 1263,
+    "height": 946
+  },
+  "click_side": "right",
+  "threshold": 30,
+  "margin": 16,
+  "min_area": 60,
+  "merge_dist": 28,
+  "click_radius": 40,
+  "scan_stable_ms": 130,
+  "scan_settle_ms": 380,
+  "empty_scans_to_finish": 2,
+  "max_clicks_per_round": 14,
+  "click_pause": 0.4,
+  "button_template": "Снимок экрана 2026-12-12 100751.png",
+  "button_threshold": 0.6,
+  "button_min_width": 120,
+  "button_scales": [
+    0.7,
+    2.0,
+    0.05
+  ],
+  "button_wait": 20.0,
+  "button_point": [
+    1375,
+    624
+  ],
+  "rounds": 1,
+  "button_scale_hint": 1.0
+}
