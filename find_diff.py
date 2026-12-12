@@ -494,24 +494,75 @@ def purple_fraction(img: np.ndarray, box, pad: int = 40) -> float:
     return float(m.mean())
 
 
+def purple_modal_box(img: np.ndarray):
+    """
+    Ищет сплошной фиолетовый прямоугольник модального окна по центру экрана
+    (победа/проигрыш/простой/«Counting your coins...»).
+    Возвращает {"x","y","w","h","cx","cy","score"} или None.
+    """
+    c = img.astype(np.float32)
+    b, g, r = cv2.split(c)
+    m = ((b > 75) & (b < 140) & (g < 60) & ((b - g) > 40)
+         & ((r - g) > 8) & ((r - b) < 20)).astype(np.uint8)
+    num, _lab, st, cent = cv2.connectedComponentsWithStats(m, connectivity=8)
+    h_img, w_img = img.shape[:2]
+    best = None
+    for i in range(1, num):
+        x, y, w, h, area = st[i]
+        if area < 20000 or w < 180:
+            continue
+        fill = area / float(w * h)
+        if fill < 0.6:
+            continue
+        cx, cy = cent[i]
+        if abs(cx / w_img - 0.5) > 0.12 or cy / h_img > 0.5:
+            continue
+        score = area * fill
+        if best is None or score > best["score"]:
+            best = {"score": score, "x": int(x), "y": int(y),
+                    "w": int(w), "h": int(h),
+                    "cx": int(cx), "cy": int(cy)}
+    return best
+
+
 def modal_visible(cfg: dict, shot: np.ndarray | None = None) -> bool:
-    """
-    Виден ли фиолетовый модальный блок (победа/проигрыш/простой) --
-    он всегда по центру страницы, поэтому проверяем правый край левой панели.
-    """
+    """Виден ли фиолетовый модальный блок (победа/проигрыш/простой/отправка)."""
     if shot is None:
         shot = grab_monitor()
-    r = cfg["left"]
-    x0 = r["left"] + int(r["width"] * 0.86)
-    x1 = r["left"] + int(r["width"] * 0.99)
-    y0 = r["top"] + int(r["height"] * 0.04)
-    y1 = r["top"] + int(r["height"] * 0.15)
-    box = shot[y0:y1, x0:x1]
-    if box.size == 0:
-        return False
-    b, g, rch = cv2.split(box.astype(np.float32))
-    m = (b > 60) & (b < 170) & (g < 80) & ((b - g) > 35) & ((rch - g) > 5)
-    return float(m.mean()) > 0.7
+    return purple_modal_box(shot) is not None
+
+
+def find_send_result(shot: np.ndarray | None = None):
+    """Кнопка SEND RESULT (жёлтая) на экране ошибки отправки результата."""
+    if shot is None:
+        shot = grab_monitor()
+    c = shot.astype(np.float32)
+    b, g, r = cv2.split(c)
+    m = ((r > 180) & (g > 130) & (b < 130) & (r > b * 1.8)).astype(np.uint8)
+    num, _lab, st, cent = cv2.connectedComponentsWithStats(m, connectivity=8)
+    h_img, w_img = shot.shape[:2]
+    box = purple_modal_box(shot)
+    if box is None:
+        return None  # кнопка бывает только внутри модалки отправки
+    best = None
+    for i in range(1, num):
+        x, y, w, h, area = st[i]
+        if area < 1800 or w < 90 or h < 26:
+            continue
+        ar = w / float(h)
+        if ar < 1.6 or ar > 5.0:
+            continue
+        cx, cy = cent[i]
+        if not (0.3 * w_img < cx < 0.7 * w_img) or cy > 0.6 * h_img:
+            continue
+        # кнопка должна лежать внутри фиолетового модального окна
+        if box is not None:
+            if not (box["x"] - 12 <= cx <= box["x"] + box["w"] + 12
+                    and box["y"] - 12 <= cy <= box["y"] + box["h"] + 12):
+                continue
+        if best is None or area > best["area"]:
+            best = {"x": int(cx), "y": int(cy), "area": int(area)}
+    return best
 
 
 def find_coin(shot: np.ndarray | None = None):
@@ -529,7 +580,7 @@ def find_coin(shot: np.ndarray | None = None):
     best = None
     for i in range(1, num):
         x, y, w, h, area = stats[i]
-        if area < 2000 or area > 3400:
+        if area < 1200 or area > 4200:
             continue
         if w < 40 or h < 40:
             continue
@@ -615,6 +666,70 @@ def click_idle_coin(cfg: dict, dry_run: bool = False, context: str = "",
 
     print("[!] не удалось закрыть оверлей простоя.")
     return True
+
+
+def handle_service_screen(cfg: dict, dry_run: bool = False,
+                          shot: np.ndarray | None = None) -> str | None:
+    """
+    Обрабатывает служебные экраны, которые не являются игровым полем.
+
+    Возвращает:
+      "coin"    -- оверлей простоя, монетка нажата;
+      "send"    -- была кнопка SEND RESULT, нажата (результат отправляется заново);
+      "loading" -- фиолетовая модалка без кнопок (например, "Counting your coins...");
+      None      -- служебных экранов нет.
+    """
+    if shot is None:
+        shot = grab_monitor()
+    if find_coin(shot):
+        click_idle_coin(cfg, dry_run, "служебный экран", shot=shot)
+        return "coin"
+
+    send = find_send_result(shot)
+    if send:
+        print(f"[сеть] жму SEND RESULT -> ({send['x']}, {send['y']})")
+        if not dry_run:
+            click(send["x"], send["y"])
+        time.sleep(1.2)
+        return "send"
+
+    if purple_modal_box(shot) is not None:
+        return "loading"
+    return None
+
+
+def wait_out_service_screens(cfg: dict, dry_run: bool = False,
+                             timeout: float = 90.0) -> None:
+    """
+    Ждёт, пока исчезнут служебные модалки (отправка результата и т.п.).
+    Кнопку PLAY AGAIN не трогает -- её обрабатывает раунд.
+    """
+    end = time.time() + timeout
+    announced = False
+    while time.time() < end:
+        check_stop()
+        shot = grab_monitor()
+        if find_coin(shot):
+            click_idle_coin(cfg, dry_run, "ожидание", shot=shot)
+            continue
+        send = find_send_result(shot)
+        if send:
+            print(f"[сеть] жму SEND RESULT -> ({send['x']}, {send['y']})")
+            if not dry_run:
+                click(send["x"], send["y"])
+            reset_shift()
+            time.sleep(1.2)
+            continue
+        if purple_modal_box(shot) is not None:
+            res = find_play_again(cfg, shot)
+            if res and res["score"] >= cfg["button_threshold"] and res["plausible"]:
+                return  # на экране кнопка -- пусть ею займётся раунд
+            if not announced:
+                print("[ожидание] идёт отправка результата, жду...")
+                announced = True
+            time.sleep(1.0)
+            continue
+        return
 
 
 
@@ -713,6 +828,11 @@ def activate_page(cfg: dict) -> None:
 
 def check_config(cfg: dict) -> bool:
     ok = True
+    try:
+        mon = _sct.monitors[1]
+        scr_w, scr_h = mon["width"], mon["height"]
+    except Exception:
+        scr_w = scr_h = None
     for key in ("left", "right"):
         r = cfg.get(key)
         if not isinstance(r, dict):
@@ -721,6 +841,13 @@ def check_config(cfg: dict) -> bool:
             continue
         if r.get("width", 0) < 50 or r.get("height", 0) < 50:
             print(f"[!] область '{key}' слишком маленькая: {r}")
+            ok = False
+            continue
+        if scr_w and (r["left"] + r["width"] > scr_w + 2
+                      or r["top"] + r["height"] > scr_h + 2):
+            print(f"[!] область '{key}' выходит за пределы экрана "
+                  f"{scr_w}x{scr_h} -- окно/разрешение изменились, "
+                  f"запустите: python find_diff.py --calibrate")
             ok = False
     return ok
 
@@ -777,24 +904,32 @@ def play_round(cfg: dict, dry_run: bool = False) -> bool:
     started = time.time()
     deadline = started + 180
 
-    # если игра "уснула" ещё до начала раунда -- будим монеткой
-    if click_idle_coin(cfg, dry_run, "начало раунда"):
-        time.sleep(0.8)
-        reset_shift()
+    # служебные экраны перед раундом (монетка, отправка результата и т.п.)
+    wait_out_service_screens(cfg, dry_run, timeout=60.0)
+    reset_shift()
 
     while clicks < cfg["max_clicks_per_round"] and time.time() < deadline:
         check_stop()
 
         shot = grab_monitor()
-        if find_coin(shot):
-            click_idle_coin(cfg, dry_run, "во время поиска", shot=shot)
+        state = handle_service_screen(cfg, dry_run, shot)
+        if state == "coin":
             reset_shift()
             empty_scans = 0
-            time.sleep(0.7)
+            time.sleep(0.5)
             continue
-        if modal_visible(cfg, shot):
-            print("  ...появилась плашка победы/проигрыша, останавливаю поиск")
-            break
+        if state == "send":
+            reset_shift()
+            empty_scans = 0
+            continue
+        if state == "loading":
+            res = find_play_again(cfg, shot)
+            if res and res["score"] >= cfg["button_threshold"] and res["plausible"]:
+                print("  ...раунд завершён (на экране плашка), останавливаю поиск")
+                break
+            print("  ...служебный экран (отправка результата), жду")
+            time.sleep(1.0)
+            continue
 
         blobs, panels, _mask, coverage = scan_differences(cfg)
         # экран сменился -- отличия больше не ищем
@@ -834,18 +969,34 @@ def play_round(cfg: dict, dry_run: bool = False) -> bool:
     # ---- кнопка PLAY AGAIN ----
     print("[кнопка] жду появления PLAY AGAIN...")
     end = time.time() + cfg["button_wait"]
+    hard_end = time.time() + 180.0
     best_score = 0.0
     while time.time() < end:
         check_stop()
-        if click_idle_coin(cfg, dry_run, "жду кнопку"):
-            reset_shift()
-            time.sleep(0.6)
+        shot = grab_monitor()
+        if find_coin(shot):
+            click_idle_coin(cfg, dry_run, "жду кнопку", shot=shot)
             continue
-        res = find_play_again(cfg)
+        send = find_send_result(shot)
+        if send:
+            print(f"[сеть] жму SEND RESULT -> ({send['x']}, {send['y']})")
+            if not dry_run:
+                click(send["x"], send["y"])
+            end = max(end, time.time() + 10.0)
+            time.sleep(1.2)
+            continue
+        res = find_play_again(cfg, shot)
         if res:
             best_score = max(best_score, res["score"])
             if res["score"] >= cfg["button_threshold"] and res["plausible"]:
                 return press_play_again(cfg, res, dry_run)
+        if purple_modal_box(shot) is not None:
+            if time.time() > hard_end:
+                print("[!] отправка результата не завершилась за 3 минуты.")
+                break
+            end = max(end, time.time() + 8.0)  # экран ещё грузится -- ждём дальше
+            time.sleep(1.0)
+            continue
         time.sleep(0.35)
 
     print(f"[кнопка] не найдена (лучший score={best_score:.2f}).")
@@ -907,14 +1058,31 @@ def button_gone(cfg: dict, timeout: float = 5.0) -> bool:
     return False
 
 
-def wait_for_board(cfg: dict, timeout: float = 20.0) -> None:
+def wait_for_board(cfg: dict, timeout: float = 40.0) -> None:
     print("[игра] жду новое поле...")
     end = time.time() + timeout
     while time.time() < end:
         check_stop()
-        if click_idle_coin(cfg, dry_run=False, context="жду поле"):
+        shot = grab_monitor()
+        if find_coin(shot):
+            click_idle_coin(cfg, dry_run=False, context="жду поле", shot=shot)
             reset_shift()
             time.sleep(0.5)
+            continue
+        send = find_send_result(shot)
+        if send:
+            print(f"[сеть] жму SEND RESULT -> ({send['x']}, {send['y']})")
+            click(send["x"], send["y"])
+            time.sleep(1.2)
+            continue
+        if purple_modal_box(shot) is not None:
+            res = find_play_again(cfg, shot)
+            if res and res["score"] >= cfg["button_threshold"] and res["plausible"]:
+                # игра всё ещё на плашке -- нажмём её ещё раз
+                press_play_again(cfg, res, False)
+                continue
+            print("[игра] жду, пока игра отправит результат...")
+            time.sleep(1.0)
             continue
         reset_shift()
         blobs, _p, _m, coverage = scan_differences(cfg)
