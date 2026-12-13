@@ -533,7 +533,10 @@ def modal_visible(cfg: dict, shot: np.ndarray | None = None) -> bool:
 
 
 def find_send_result(shot: np.ndarray | None = None):
-    """Кнопка SEND RESULT (жёлтая) на экране ошибки отправки результата."""
+    """
+    Жёлтая кнопка действия в модалке: SEND RESULT (ошибка отправки)
+    или TRY AGAIN (оверлей простоя без монетки). Возвращает центр или None.
+    """
     if shot is None:
         shot = grab_monitor()
     c = shot.astype(np.float32)
@@ -541,9 +544,6 @@ def find_send_result(shot: np.ndarray | None = None):
     m = ((r > 180) & (g > 130) & (b < 130) & (r > b * 1.8)).astype(np.uint8)
     num, _lab, st, cent = cv2.connectedComponentsWithStats(m, connectivity=8)
     h_img, w_img = shot.shape[:2]
-    box = purple_modal_box(shot)
-    if box is None:
-        return None  # кнопка бывает только внутри модалки отправки
     best = None
     for i in range(1, num):
         x, y, w, h, area = st[i]
@@ -553,13 +553,18 @@ def find_send_result(shot: np.ndarray | None = None):
         if ar < 1.6 or ar > 5.0:
             continue
         cx, cy = cent[i]
-        if not (0.3 * w_img < cx < 0.7 * w_img) or cy > 0.6 * h_img:
+        if not (0.3 * w_img < cx < 0.7 * w_img) or cy > 0.75 * h_img:
             continue
-        # кнопка должна лежать внутри фиолетового модального окна
-        if box is not None:
-            if not (box["x"] - 12 <= cx <= box["x"] + box["w"] + 12
-                    and box["y"] - 12 <= cy <= box["y"] + box["h"] + 12):
-                continue
+        # вокруг кнопки должен быть фиолетовый фон модального окна
+        pad = 22
+        ring = shot[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad]
+        if ring.size == 0:
+            continue
+        rb, rg, rr = cv2.split(ring.astype(np.float32))
+        purple = ((rb > 60) & (rb < 170) & (rg < 80)
+                  & ((rb - rg) > 35) & ((rr - rg) > 5))
+        if float(purple.mean()) < 0.3:
+            continue
         if best is None or area > best["area"]:
             best = {"x": int(cx), "y": int(cy), "area": int(area)}
     return best
@@ -687,7 +692,8 @@ def handle_service_screen(cfg: dict, dry_run: bool = False,
 
     send = find_send_result(shot)
     if send:
-        print(f"[сеть] жму SEND RESULT -> ({send['x']}, {send['y']})")
+        print(f"[кнопка] жму жёлтую кнопку (SEND RESULT / TRY AGAIN) -> "
+              f"({send['x']}, {send['y']})")
         if not dry_run:
             click(send["x"], send["y"])
         time.sleep(1.2)
@@ -714,7 +720,8 @@ def wait_out_service_screens(cfg: dict, dry_run: bool = False,
             continue
         send = find_send_result(shot)
         if send:
-            print(f"[сеть] жму SEND RESULT -> ({send['x']}, {send['y']})")
+            print(f"[кнопка] жму жёлтую кнопку (SEND RESULT / TRY AGAIN) -> "
+                  f"({send['x']}, {send['y']})")
             if not dry_run:
                 click(send["x"], send["y"])
             reset_shift()
@@ -979,12 +986,12 @@ def play_round(cfg: dict, dry_run: bool = False) -> bool:
             continue
         send = find_send_result(shot)
         if send:
-            print(f"[сеть] жму SEND RESULT -> ({send['x']}, {send['y']})")
+            print(f"[кнопка] жму жёлтую кнопку (SEND RESULT / TRY AGAIN) -> "
+                  f"({send['x']}, {send['y']})")
             if not dry_run:
                 click(send["x"], send["y"])
-            end = max(end, time.time() + 10.0)
-            time.sleep(1.2)
-            continue
+            time.sleep(1.5)
+            return True  # вместо кнопки PLAY AGAIN -- жёлтая кнопка действия
         res = find_play_again(cfg, shot)
         if res:
             best_score = max(best_score, res["score"])
